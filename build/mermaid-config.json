@@ -1,4 +1,11 @@
 {
+  "theme": "default",
+  "look": "classic",
+  "layout": "dagre",
+  "flowchart": {
+    "rankSpacing": 35,
+    "padding": 8
+  },
   "sequence": {
     "actorMargin": 20,
     "width": 95,
