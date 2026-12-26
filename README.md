@@ -10,6 +10,22 @@
 
 **[Read online](https://ssudake.com/books/k8s-worksheet/)** · **[Download the PDF](https://github.com/sanketsudake/k8s-worksheet/releases/latest/download/kubernetes-internals-worksheet.pdf)** · [all releases](https://github.com/sanketsudake/k8s-worksheet/releases)
 
+## How to use this edition
+
+The source covers **Kubernetes v1.38**.
+Start with a pod manifest and follow one request before you study each component.
+
+| Goal | Reading order | Check your understanding |
+|---|---|---|
+| Trace a pod | [Flow 1](chapters/ch01.md#flow-1-what-happens-when-you-run-kubectl-apply) → [Flow 5](chapters/ch03.md#flow-5-what-happens-when-a-pod-is-created-and-a-node-is-chosen) → [Flow 8](chapters/ch04.md#flow-8-what-happens-when-a-pod-goes-from-created-to-running-master-flow) → [Flow 23](chapters/ch07.md#flow-23-what-happens-when-a-pod-becomes-ready-endpoint-propagation) | Try the read-only readiness exercise after Flow 8. |
+| Write a controller | Chapters 2, 5 and 6 | Find the bugs in the three Go examples before reading the fixes. |
+| Diagnose a startup failure | Chapters 3, 4 and 7–9 | Name the last successful step and the next object or log to inspect. |
+| Make a platform decision | Chapters 10–12 | Use the failure matrix, then write the one-page strategy before reading the example. |
+
+For each route, answer one question aloud.
+Use [Appendix C](chapters/appendices.md#appendix-c--answer-quality-rubric) to score it.
+Return the next day and draw the flow from memory.
+
 ## Chapters
 
 **Part A — Foundations & control plane internals**

@@ -6,33 +6,39 @@
 
 | Operation | resourceVersion | Meaning |
 |---|---|---|
-| get | unset | Most recent: quorum read through etcd — strongest, most expensive |
+| get | unset | Most recent. A fresh watch cache can serve it in v1.38 |
 | get | `"0"` | Any: served from the API server watch cache, may be stale |
 | get | `"<rv>"` | Not older than the given version |
-| list | unset | Most recent: quorum read, full cost — the expensive one |
-| list | `"0"` | Any: served from watch cache; what informers use on relist |
+| list | unset | Most recent. The server can verify cache freshness against etcd |
+| list | `"0"` | Any available snapshot, possibly stale |
 | list | `"<rv>"` + `resourceVersionMatch: NotOlderThan` | At least that fresh, cache-friendly |
 | list | `"<rv>"` + `resourceVersionMatch: Exact` | Exactly that version; fails if compacted away |
 | watch | unset | Sends current state as synthetic ADDED events, then streams from most recent |
 | watch | `"0"` | Same, but the starting snapshot may be stale |
 | watch | `"<rv>"` | Stream events strictly after that version; `410 Gone` if compacted — the "too old resource version" relist trigger (Flow 3) |
 
+With WatchList (stable in v1.38), the initial bookmark separates the snapshot from later changes (Flow 3).
+
 ### QoS classes and eviction order
 
-| QoS class | Definition | Kubelet eviction rank | OOM behavior |
-|---|---|---|---|
-| Guaranteed | requests = limits for every container (CPU and memory) | Evicted last | Lowest OOM score adj (-997), killed last |
-| Burstable | Some requests set, not fully guaranteed | Middle: ranked by usage above requests, then priority | OOM score scales with request size |
-| BestEffort | No requests or limits | Evicted first | Highest OOM score adj (1000), killed first |
+Use pod-level CPU and memory settings when present.
+Otherwise check each app and init container.
 
-Kubelet eviction (node pressure, Flow 14) ranks by: usage exceeding requests first, then pod priority, then how far usage exceeds requests. Kernel OOM-kill is separate and ranks by OOM score, not by kubelet policy.
+| QoS class | CPU and memory | Typical Linux OOM score adjustment |
+|---|---|---|
+| Guaranteed | Both have positive requests equal to limits | −997 |
+| Burstable | Some value set, without meeting Guaranteed criteria | Depends on memory request |
+| BestEffort | Neither requested nor limited | 1000 |
+
+For memory eviction the kubelet ranks pods above requests first, then by lower priority, then by larger overage (Flow 14).
+The kernel makes separate OOM decisions.
 
 ### Probe types and effects
 
 | Probe | On failure | What it does NOT do |
 |---|---|---|
 | Liveness | Kubelet restarts the container (per restartPolicy) | Does not remove from Service endpoints first |
-| Readiness | Pod marked NotReady; removed from EndpointSlices; traffic stops | Does not restart anything |
+| Readiness | Pod Ready becomes false. The endpoint normally stops receiving new connections | Does not restart anything |
 | Startup | Holds liveness/readiness until it passes; failure past threshold restarts the container | Does not run again after first success |
 
 Confusing liveness with readiness is a classic outage: restart storms where you needed traffic removal (Flow 13).
@@ -50,23 +56,25 @@ Confusing liveness with readiness is a classic outage: restart storms where you 
 
 Mutation always precedes validation, so validators see the final object (Flow 1, Flow 4).
 
-### Default workqueue rate limits (client-go / controller-runtime)
+### Default client-go controller rate limiter
 
 | Limiter | Default | Effect |
 |---|---|---|
 | Per-item exponential backoff | 5 ms base, doubling, 1000 s cap | A repeatedly failing item retries at 5ms, 10ms, 20ms … up to ~16.7 min |
-| Overall token bucket | 10 qps, burst 100 | Caps total requeue rate across all items |
+| Overall token bucket | 10 qps, burst 100 | Limits retries that use this limiter |
 
-The default limiter takes the slower of the two. Per-item backoff resets on `Forget` (successful reconcile).
+The combined limiter uses the longer delay.
+`Forget` resets per-item backoff.
+Controller-runtime can use per-item backoff alone (Chapter 6).
 
 ### Grace periods and timing defaults
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `terminationGracePeriodSeconds` | 30 s | SIGTERM → wait → SIGKILL window (Flow 9) |
+| `terminationGracePeriodSeconds` | 30 s | Shared budget for preStop and shutdown (Flow 9) |
 | `kubectl delete --grace-period=0 --force` | — | Deletes the API object without waiting; container may still be running |
 | Node lease renew interval | 10 s | Kubelet heartbeat |
-| `node-monitor-grace-period` | 50 s | Missed heartbeats before NotReady |
+| `node-monitor-grace-period` | 50 s | Missed heartbeats before Ready becomes Unknown |
 | Default NoExecute toleration | 300 s | Time pods stay on an unreachable node before eviction (Flow 12) |
 | Leader election (lease / renew / retry) | 15 s / 10 s / 2 s | Standard controller leader-election timings (Flow 20) |
 
@@ -74,10 +82,11 @@ The default limiter takes the slower of the two. Per-item backoff resets on `For
 
 | Field | Rounding | 10 replicas at the 25% default |
 |---|---|---|
-| `maxSurge` | Rounds **up** | 3 extra — up to 13 pods |
+| `maxSurge` | Rounds **up** | 3 extra, excluding terminating pods |
 | `maxUnavailable` | Rounds **down** | 2 — at least 8 available |
 
-The rounding directions are safety-biased: never less capacity than the percentage promises (Flow 15).
+These bounds guide rollout decisions.
+Pod failures can still reduce availability (Flow 15).
 
 ### Common container exit codes
 
@@ -111,17 +120,17 @@ The failure-mode matrix — which component going down breaks what — lives in 
 - **CRI (Container Runtime Interface)** — the gRPC API the kubelet uses to talk to the runtime.
 - **CSI (Container Storage Interface)** — the gRPC contract storage drivers implement for provisioning and mounting volumes.
 - **DRA (Dynamic Resource Allocation)** — the claim-based API (GA since v1.34) for allocating devices like GPUs; since v1.37 it also serves plain extended-resource requests.
-- **DeltaFIFO** — the informer's internal queue of object changes between the reflector and the cache.
+- **DeltaFIFO** — a queue that groups pending changes by object key.
 - **DeviceClass** — the DRA object an admin curates to preselect devices; the StorageClass analog.
 - **EndpointSlice** — a chunk of a Service's backend addresses; sliced to keep watch updates small.
-- **etcd** — the consistent key-value store holding all cluster state; raft-replicated.
+- **etcd** — the replicated key-value store for Kubernetes API objects.
 - **Eviction** — removing a pod from a node: by node pressure (kubelet), by the eviction API (voluntary), or by taint-based deletion from the taint-eviction controller.
 - **Expectations pattern** — a controller's in-memory note of writes it just made, so a lagging cache doesn't cause duplicates.
 - **Finalizer** — a marker on an object that blocks its deletion until a controller removes the marker.
 - **Gateway API** — the successor to Ingress for traffic routing; Ingress is frozen, not removed.
 - **Garbage collection (GC)** — deletion of objects whose owners (via ownerReferences) are gone.
 - **HPA (Horizontal Pod Autoscaler)** — controller that changes replica counts based on metrics.
-- **Informer** — a client-side cache that lists then watches a resource and calls handlers on changes.
+- **Informer** — a client-side cache that tracks a resource and calls handlers on changes.
 - **Kubelet** — the node agent that runs pods via CRI and reports status.
 - **kube-proxy** — the per-node component programming Service routing rules (iptables, nftables, or the deprecated IPVS).
 - **KYAML** — a strict YAML subset for Kubernetes manifests; `kubectl get -o kyaml` (stable in v1.37).
@@ -137,10 +146,10 @@ The failure-mode matrix — which component going down breaks what — lives in 
 - **Preemption** — the scheduler evicting lower-priority pods to make room for a pending one.
 - **Quorum** — the majority of etcd members required to commit writes.
 - **Reconcile** — one run of a controller's logic for one object: observe, diff, act.
-- **Reflector** — the informer part that performs the LIST and WATCH against the API server.
+- **Reflector** — the informer component that obtains a snapshot and watches for changes.
 - **ResourceClaim** — the DRA object requesting a device for a pod; the PVC analog.
 - **ResourceSlice** — the DRA object where a driver publishes device inventory the scheduler allocates from.
-- **resourceVersion** — the change counter on every object; powers optimistic concurrency and watch resumption.
+- **resourceVersion** — a version identifying an object revision or collection snapshot.
 - **Resync** — periodic replay of the informer cache into handlers; not a re-LIST.
 - **RuntimeClass** — the object selecting which runtime handler (runc, gVisor, Kata) runs a pod's sandbox.
 - **Sandbox** — the pod's shared environment (network namespace, cgroup parent) created before containers.
@@ -150,14 +159,39 @@ The failure-mode matrix — which component going down breaks what — lives in 
 - **StorageVersionMigration** — the object that asks the control plane to rewrite stored resources to the current storage version or encryption key (GA in v1.37).
 - **Taint / toleration** — node-side repellent and pod-side exemption controlling placement and eviction.
 - **Topology spread constraint** — a rule spreading replicas across zones or nodes.
-- **VolumeAttachment** — the object recording that a volume is attached to a node; driven by the attach-detach controller.
+- **VolumeAttachment** — a request to attach a volume to a node, with attachment status.
 - **Watch** — a streaming API request delivering object changes as events.
 - **Watch cache** — the API server's per-resource in-memory cache that fans one etcd watch out to all clients.
 - **Workqueue** — the rate-limited, deduplicating queue between informer events and reconciles.
 
 ## Appendix C — Answer-quality rubric
 
-What interviewers listen for, by tier:
+### Practice without a cluster
+
+A Service selects `app=web` and uses the default readiness behavior.
+Both pods match the selector.
+Assume a ClusterIP Service with the default routing policy and the iptables data path from Flow 22.
+A client opens a new connection after the routing rules have updated.
+
+| Pod | Phase | Ready | IP | EndpointSlice ready |
+|---|---|---|---|---|
+| web-a | Running | False | 10.0.0.8 | false |
+| web-b | Running | True | 10.0.0.9 | true |
+
+Which backend can receive the connection?
+If web-a recovers, which component updates each object?
+Will the existing connection move?
+
+**Check your answer.** Only web-b is eligible at first.
+After a successful probe, the kubelet updates web-a’s status.
+The EndpointSlice controller marks its endpoint ready and kube-proxy updates local rules.
+A new connection can reach either pod, but conntrack keeps the original one on web-b (Flows 13, 22 and 23).
+
+**New case.** Both pods are Ready, but neither address appears in the slices.
+What would you check before investigating the network?
+Compare the Service selector, pod labels and namespace.
+
+### Score your answer
 
 | Tier | The question probes | Strong signal | Weak signal |
 |---|---|---|---|
@@ -183,15 +217,18 @@ Two more mark principal-level answers — and a staff candidate who shows them s
 
 *Weak:* "Kubernetes sees the pod is unhealthy and reschedules it to another node."
 
-*Strong:* "The kubelet — probes are local, the control plane isn't involved — kills that container and restarts it in place per restartPolicy, with backoff. The pod stays on the node; nothing is rescheduled. If I wanted traffic removed instead, that's the readiness probe updating EndpointSlices. Mixing the two causes restart storms during dependency outages."
+*Strong:* "At the failure threshold, the kubelet stops the container.
+The restart policy determines whether it restarts on the same node.
+For traffic control I would use readiness.
+Checking a shared dependency in a liveness probe could restart every replica at once."
 
 *Principal:* everything in the strong answer, then the unit of impact changes: "At fleet scale I don't rely on every team knowing this. One dependency-checking liveness probe pattern can restart-storm an entire tier, so the platform bans that shape by admission policy and makes the right probe the paved-road default. The mechanism is table stakes — the job is making the mistake impossible."
 
-The strong answer names the actor, corrects the scope, contrasts the neighboring mechanism, and volunteers the failure mode. The principal answer keeps all of that and moves the blast radius from one pod to every team's pods — then does something about it.
+Try the same exercise with readiness failure and a node outage (Flows 13 and 12).
 
 ## Appendix D — The principal's lens
 
-Chapters 1–10 teach mechanisms. At principal and distinguished level the interview changes unit: from one cluster to a fleet, from correctness to cost, from "how does it work" to "what should we do". This appendix reframes each subsystem at that altitude, tabulates the recurring bets, and ends with critique prompts to argue out loud. Staff candidates: read it to see the next rung.
+For each mechanism in Chapters 1–10, ask what changes when a decision affects a fleet.
 
 ### Zoom out, chapter by chapter
 
@@ -200,7 +237,8 @@ Chapters 1–10 teach mechanisms. At principal and distinguished level the inter
 - **Scheduling (Ch 3).** Scheduling is bin-packing economics. Requests are a price signal teams game: systematic over-requesting shows up as a "full" cluster at 40% usage, and the fix is incentive design — showback, quotas, right-sizing tools — not a scheduler flag.
 - **The node (Ch 4).** Eviction ranking and QoS are a business-priority statement written in YAML. Decide platform-wide which classes of work die first under pressure; otherwise the defaults decide, and they do not know your revenue path.
 - **Controllers (Ch 5–6).** The controller pattern is an org pattern. A CRD is an API your team supports forever — versioning, conversion, deprecation, every consumer. And many teams' controllers interacting produce emergent behavior nobody owns; someone must own the interaction budget, usually the platform team.
-- **Networking (Ch 7).** The dataplane this book teaches — kube-proxy programming the kernel — is consolidating under eBPF CNIs, and the service-mesh layer above it (outside this book's scope) went sidecar-less (ambient mode GA since late 2024); sidecar proxies persist where heavy L7 policy earns their cost. NetworkPolicy doubles as a compliance artifact: auditors read it.
+- **Networking (Ch 7).** Compare per-pod proxy costs with the failure impact of shared proxies (Q 12.4).
+  Check that the network plugin enforces the policies you publish.
 - **Storage (Ch 8).** Storage is where cloud lock-in actually lives: compute moves between clusters easily, volumes and their topology do not. Stateful-on-Kubernetes is a per-system judgment — operators made it routine for some databases, free for none.
 - **Runtime and devices (Ch 9).** DRA is the project's bet that Kubernetes wins AI infrastructure. In accelerator fleets, device cost dominates everything else: scheduler efficiency is measured in money, and idle-GPU percentage is a board-level number.
 - **Scale (Ch 10).** Past one cluster's limits you trade a technical problem for an organizational one. Every admission webhook, CRD, and controller you ship now has fleet-wide blast radius — design the staged-rollout system for platform changes before the fleet exists; retrofitting one during an incident is how fleets die.
@@ -211,7 +249,7 @@ Chapters 1–10 teach mechanisms. At principal and distinguished level the inter
 
 | Workload shape | Why Kubernetes strains | What wins today | What would change the answer |
 |---|---|---|---|
-| Large-scale ML training | Gang scheduling is in-tree only at beta (gated off); topology and fabric scheduling remain add-ons (Kueue, Volcano) | Slurm-class schedulers still run the biggest dedicated training fleets | DRA maturity plus queueing layers closing the gap |
+| Large-scale ML training | Native gang and topology-aware scheduling are opt-in beta features | Existing dedicated training queues and fabric constraints | Compare queue time and jobs per GPU-hour |
 | A handful of services | A platform team costs more than the product | PaaS or serverless | Fleet growth or compliance requirements |
 | Bursty, event-shaped work | Paying for idle nodes; cold-start fights | Serverless platforms | A sustained baseline load appears |
 | Hard real-time or kernel-bypass | The abstraction is in the way: scheduling jitter, network stack | Bare metal, specialized OS | Rarely changes |
@@ -245,28 +283,32 @@ Chapters 1–10 teach mechanisms. At principal and distinguished level the inter
 Argue both sides out loud, then commit — expect the follow-up to attack whichever side you take.
 
 1. **"Kubernetes is too complex for 90% of the teams using it."** For: most teams need "run my container, give it a URL" and inherit a distributed system instead. Against: the complexity belongs to the domain — Kubernetes just refuses to hide it, and platforms on top can. A position: both are true at different layers; the real failure is organizational — handing raw Kubernetes to product teams instead of a paved road built on it.
-2. **"etcd was the wrong choice."** For: the ~8 GiB practical ceiling and watch fan-out cap cluster size and forced the fleet era. Against: strict consistency made resourceVersion, watches, and optimistic concurrency simple enough to build an ecosystem on. A position: right choice then; the mistake today is treating one etcd as the unit of scale — cluster sharding is the working answer, sharded list/watch the upstream one.
+2. **"etcd was the wrong choice."** A single store limits write throughput but simplifies coordination.
+   If informer traffic dominates, try sharded list/watch first.
+   It reduces client load without partitioning etcd.
 3. **"CRDs created an unmaintainable ecosystem."** For: every install drags in third-party APIs with unowned lifecycles; abandoned operators rot clusters. Against: CRDs are why Kubernetes won — the extensibility flywheel produced the ecosystem that made it the default. A position: the flywheel was worth it; the missing half is discipline — own your CRDs like public APIs, audit third-party ones like dependencies.
 4. **"The service-mesh sidecar was a mistake."** For: per-pod proxies taxed every pod's memory and latency, and their lifecycle problems were bad enough that Kubernetes built native sidecar support (Chapter 4). Against: sidecars delivered mesh features a decade before kernels could, with per-pod isolation. A position: right pattern for its decade; L3/L4 belongs in the kernel now (eBPF, ambient), and sidecars retreat to the heavy-L7 cases that still pay their rent.
-5. **"Kubernetes will lose AI training to specialized schedulers."** For: Slurm-class systems still own the biggest training fleets; in-tree gang scheduling is beta and gated off, and topology scheduling remains an add-on. Against: DRA is GA, queueing layers are maturing, and "everything else already runs here" is enormous gravity. A position: inference is already Kubernetes'; training converges as DRA and queueing close the gap — bet on convergence, and keep a bridge to the dedicated fleet meanwhile.
+5. **"Kubernetes will lose AI training to specialized schedulers."** Dedicated schedulers already manage complex queues.
+   Kubernetes v1.38 offers stable device sharing and optional beta group placement.
+   Compare one real training job on both platforms before choosing (Chapter 12).
 
 ## Appendix E — Further reading
 
-**Official docs (stable top-level pages)**
+**Official documentation**
 
-- Kubernetes concepts: https://kubernetes.io/docs/concepts/ — architecture, workloads, and the controller model.
-- Reference section: https://kubernetes.io/docs/reference/ — API conventions and the "API Concepts" page (resourceVersion semantics, watches, SSA).
-- Large-cluster considerations and scalability thresholds: https://kubernetes.io/docs/setup/best-practices/cluster-large/
-- etcd documentation: https://etcd.io/docs/ — raft, quotas, maintenance (compaction, defrag, snapshot restore).
-- Kubernetes v1.37 release blog: https://kubernetes.io/blog/2026/08/26/kubernetes-v1-37-release/ — the baseline release for this edition.
-- Pod certificates and ClusterTrustBundles: https://kubernetes.io/blog/2026/08/28/kubernetes-v1-37-pod-certificates-and-cluster-trust-bundles/ — the issuance flow behind Chapter 2's identity paragraph.
+- [Kubernetes v1.38 release](https://kubernetes.io/blog/2026/12/16/kubernetes-v1-38-release/) and [version skew policy](https://kubernetes.io/releases/version-skew-policy/) for Q 10.7.
+- [API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) for versions and watches (Flow 3).
+- [Pod lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) for conditions and termination (Flows 8–9).
+- [Workload-aware scheduling](https://kubernetes.io/blog/2026/12/17/kubernetes-v1-38-workload-aware-scheduling/) for the beta gates in Q 3.8.
+- [Large clusters](https://kubernetes.io/docs/setup/best-practices/cluster-large/) and [etcd recovery](https://etcd.io/docs/v3.7/op-guide/recovery/) for Chapter 10.
+- [Pod certificates and trust bundles](https://kubernetes.io/blog/2026/08/28/kubernetes-v1-37-pod-certificates-and-cluster-trust-bundles/) for Chapter 2.
 
 **Lineage papers (read before a distinguished-level loop)**
 
 - "Large-scale cluster management at Google with Borg" (EuroSys 2015) — the system Kubernetes distilled.
 - "Borg, Omega, and Kubernetes" (ACM Queue, 2016) — the design lessons across all three, from the people who built them.
 
-**Load-bearing KEPs** (browse by number at https://github.com/kubernetes/enhancements)
+**Kubernetes Enhancement Proposals (KEPs)** in the [enhancements repository](https://github.com/kubernetes/enhancements)
 
 - KEP-4381 — DRA structured parameters: the design that took Dynamic Resource Allocation to GA.
 - KEP-753 — Sidecar containers: why sidecars are init containers with `restartPolicy: Always`.
@@ -275,7 +317,7 @@ Argue both sides out loud, then commit — expect the follow-up to attack whiche
 
 **Source-code entry points**
 
-- https://github.com/kubernetes/kubernetes — `pkg/controller/` holds the built-in controllers (deployment, replicaset, job, nodelifecycle); readable and canonical.
-- https://github.com/kubernetes/client-go — `tools/cache/` (reflector, DeltaFIFO, informers) and `util/workqueue/`; the machinery of Chapter 5.
-- https://github.com/kubernetes-sigs/controller-runtime — the manager/builder/reconciler stack of Chapter 6.
-- https://github.com/kubernetes/sample-controller — the smallest complete controller against raw client-go; read it once, end to end.
+- [Kubernetes controllers](https://github.com/kubernetes/kubernetes/tree/v1.38.0/pkg/controller) — trace Deployment and ReplicaSet reconciliation in Flow 15.
+- [client-go cache](https://github.com/kubernetes/kubernetes/tree/v1.38.0/staging/src/k8s.io/client-go/tools/cache) — follow the reflector and shared informer in Chapter 5.
+- [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) — the manager, builder and reconciler in Chapter 6.
+- [Sample controller](https://github.com/kubernetes/sample-controller) — a complete controller built with client-go.
