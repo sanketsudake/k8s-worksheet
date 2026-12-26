@@ -57,7 +57,7 @@ def render_mermaid(code: str) -> str:
         src = os.path.join(DIA, f"{h}.mmd")
         with open(src, "w") as f:
             f.write(code)
-        cmd = ["mmdc", "-i", src, "-o", png, "-b", "white", "-s", "3", "-w", "1000",
+        cmd = ["mmdc", "-i", src, "-o", png, "-b", "white", "-s", "3",
                "-p", PPTR, "-c", MERMAID_CFG, "--quiet"]
         # One retry: a browser-launch timeout on a cold runner is transient,
         # and a real diagram error fails the same way twice.
@@ -130,11 +130,11 @@ for part_title, files in PARTS:
 toc_html = ['<div class="toc-page"><h2 class="toc-h">Contents</h2><ul class="toc">']
 for level, title, anchor in toc_entries:
     cls = "toc-part" if level == 0 else "toc-ch"
-    toc_html.append(f'<li class="{cls}"><a href="#{anchor}"><span class="t">{title}</span><span class="pg"></span></a></li>')
+    toc_html.append(f'<li class="{cls}"><a href="#{anchor}">{title}</a></li>')
 toc_html.append("</ul>")
-toc_html.append('<h2 class="toc-h">The 30 flows</h2><ul class="toc flows">')
+toc_html.append('<h2 class="toc-h flows">The 30 flows</h2><ul class="toc flows">')
 for num, title, anchor in sorted(flow_entries):
-    toc_html.append(f'<li class="toc-flow"><a href="#{anchor}"><span class="t"><b>{num}.</b> {title}</span><span class="pg"></span></a></li>')
+    toc_html.append(f'<li class="toc-flow"><a href="#{anchor}"><b>{num}.</b> {title}</a></li>')
 toc_html.append("</ul></div>")
 
 BUILD = os.path.dirname(os.path.abspath(__file__))

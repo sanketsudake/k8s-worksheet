@@ -3,7 +3,20 @@
 Every flow traces one event end to end — from the command you type to the container that runs, and in Part E, across a whole fleet of clusters.
 Each has numbered steps, a diagram, and the ways it fails in production.
 
-Flow 8 is the master flow: other chapters in Parts A–D zoom into their segment of it and say so; Part E's flows run above it, across clusters.
+**First pass.** Read Flows 1, 5, 8 and 23 in that order.
+They trace one pod from submission to its first Service connection.
+
+## Find a flow by symptom
+
+| Observation | First check | Follow the result |
+|---|---|---|
+| The API rejects the write | HTTP status and error message | 403 → Flow 1, 409 → Flow 2, webhook timeout → Flow 4 |
+| Pod stays Pending | `spec.nodeName` and events | Unassigned → Flows 5–7. Check a pending claim in Flow 24 or 26. |
+| Pod has a node but no container | Sandbox and volume events | Flow 8, then Flow 21 for networking or Flow 24 for storage |
+| Pod runs but receives no requests | Pod Ready condition and EndpointSlice addresses | False → Flow 13. True → Flows 23 and 22. |
+| A controller repeats work | Object versions and queue activity | Flows 3, 18 and 19 |
+| Many workloads stop changing | API reachability and etcd quorum | Flows 27 and 28 |
+| A change fails only in some regions | Rollout ring and API versions | Flows 29 and 30 |
 
 ## Part A — Foundations & control plane internals
 
